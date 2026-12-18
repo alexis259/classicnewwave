@@ -531,9 +531,10 @@ function setStatusPill(row) {
     timeZone: 'America/New_York', hour: 'numeric', hour12: false
   }).format(new Date()), 10);
 
-  if (row.ig_posted) {
+  // "Posted" needs a post id, not just the flag: a flag with no id has fooled this before.
+  if (row.ig_posted && row.ig_post_id) {
     setDot('green', 'on air');
-  } else if (nycHour >= 9 && !row.ig_posted) {
+  } else if (nycHour >= 9) {
     setDot('red', 'post failed');
   } else if (row.alert_flag && !row.alert_ig_posted) {
     setDot('yellow', `${row.alert_flag} alert pending`);
@@ -544,7 +545,7 @@ function setStatusPill(row) {
 
 // ── DAILY POST ──
 function renderDailyPost(row) {
-  const posted    = !!row.ig_posted;
+  const posted    = !!(row.ig_posted && row.ig_post_id);
   const postedAt  = row.ig_posted_at;
   const postId    = row.ig_post_id;
   const caption   = row.ig_caption;
@@ -580,7 +581,8 @@ function renderDailyPost(row) {
         <div class="post-status-row">
           <div class="post-status-badge ${statusClass}">${statusLabel}</div>
           ${posted ? `<div class="post-timestamp">${formatTime(postedAt)}</div>` : ''}
-          ${failed ? `<div class="post-timestamp" style="color:var(--red)">cron ran but ig_posted not set</div>` : ''}
+          ${failed ? `<div class="post-timestamp" style="color:var(--red)">${row.ig_posted ? 'marked posted, but Instagram never gave a post id' : 'not posted'}</div>` : ''}
+          ${row.ig_error ? `<div class="post-timestamp" style="color:var(--red)">${escHtml(row.ig_error)}</div>` : ''}
         </div>
 
         <div class="post-meta-grid">

@@ -4,6 +4,7 @@
 
 const { generateAndUpload } = require('./generate-ig-graphic');
 const { generateCaption } = require('./ig-caption');
+const { publishDaily, describeError, recordIgError } = require('./ig-publish');
 const { shouldSkipCron } = require('./schedule-gate');
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -11,8 +12,6 @@ const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const META_IG_USER_ID = process.env.META_IG_USER_ID;
 const META_PAGE_ACCESS_TOKEN = process.env.META_PAGE_ACCESS_TOKEN;
 const ADMIN_PW = process.env.ADMIN_PW;
-
-const META_API = 'https://graph.facebook.com/v21.0';
 
 async function supabaseFetch(path, options = {}) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1${path}`, {
@@ -31,83 +30,6 @@ async function supabaseFetch(path, options = {}) {
 
 function toNYCDateKey(date) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(date);
-}
-
-async function createIGContainer(imageUrl, caption, isStory) {
-  const params = new URLSearchParams({ access_token: META_PAGE_ACCESS_TOKEN });
-  params.set('image_url', imageUrl);
-  if (isStory) {
-    params.set('media_type', 'STORIES');
-  } else {
-    params.set('caption', caption);
-  }
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta container error: ${data.error.message}`);
-  return data.id;
-}
-
-async function createCarouselItem(imageUrl) {
-  const params = new URLSearchParams({
-    access_token: META_PAGE_ACCESS_TOKEN,
-    image_url: imageUrl,
-    is_carousel_item: 'true'
-  });
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta carousel item error: ${data.error.message}`);
-  return data.id;
-}
-
-async function createCarouselContainer(childIds, caption) {
-  const params = new URLSearchParams({
-    access_token: META_PAGE_ACCESS_TOKEN,
-    media_type: 'CAROUSEL',
-    caption,
-    children: childIds.join(',')
-  });
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta carousel container error: ${data.error.message}`);
-  return data.id;
-}
-
-async function waitForContainer(containerId, maxWaitMs = 90000) {
-  const interval = 3000;
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    const res = await fetch(
-      `${META_API}/${containerId}?fields=status_code&access_token=${META_PAGE_ACCESS_TOKEN}`
-    );
-    const data = await res.json();
-    if (data.status_code === 'FINISHED') return;
-    if (data.status_code === 'ERROR') throw new Error(`Meta container processing failed: ${containerId}`);
-    await new Promise(r => setTimeout(r, interval));
-  }
-  throw new Error(`Meta container timed out after ${maxWaitMs}ms: ${containerId}`);
-}
-
-async function publishIGContainer(containerId) {
-  const params = new URLSearchParams({
-    creation_id: containerId,
-    access_token: META_PAGE_ACCESS_TOKEN
-  });
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media_publish`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta publish error: ${data.error.message}`);
-  return data.id;
 }
 
 exports.handler = async (event) => {
@@ -151,8 +73,10 @@ exports.handler = async (event) => {
     };
   }
 
+  let claimed = false;   // we set the in-flight claim and haven't produced a post yet
+  let feedLive = false;  // the feed post is on Instagram
+  let dateKey = toNYCDateKey(new Date());
   try {
-    const dateKey = toNYCDateKey(new Date());
 
     // Always force-refresh before posting so the score reflects the latest OWM forecast.
     // Handles row creation, synopsis generation, and re-scoring in one call —
@@ -195,9 +119,12 @@ exports.handler = async (event) => {
       return { statusCode: 500, headers, body: JSON.stringify({ error: 'No synopsis available yet' }) };
     }
 
-    // Cron: skip if already posted (guards against at-least-once delivery duplicates)
-    // Manual admin post: always allow — password already gates access
-    if (isCron && row.ig_posted) {
+    // "Posted" means Instagram gave us a post id, not just that a flag is set. A flag
+    // with no id is either a claim still in flight (recent) or a stray / abandoned
+    // one, which must not silence the 8am job (it did on Dec 18: the flag was already
+    // true with no post at all, and the run skipped without trying).
+    const CLAIM_WINDOW_MS = 10 * 60 * 1000;
+    if (isCron && row.ig_posted && row.ig_post_id) {
       console.log('auto-post-ig: already posted today — skipping (cron)');
       return {
         statusCode: 200,
@@ -205,13 +132,22 @@ exports.handler = async (event) => {
         body: JSON.stringify({ skipped: true, reason: 'Already posted today' })
       };
     }
+    if (isCron && row.ig_posted && !row.ig_post_id) {
+      const claimedAt = row.ig_posted_at ? new Date(row.ig_posted_at).getTime() : 0;
+      if (claimedAt && Date.now() - claimedAt < CLAIM_WINDOW_MS) {
+        console.log('auto-post-ig: another run is posting right now — skipping (cron)');
+        return { statusCode: 200, headers, body: JSON.stringify({ skipped: true, reason: 'Post in progress' }) };
+      }
+      console.warn('auto-post-ig: ig_posted is set but there is no post id — treating the day as NOT posted');
+    }
 
-    // Optimistic lock: claim ig_posted immediately so concurrent cron runs skip out
+    // Claim the post so a concurrent duplicate run skips; the claim carries its time
+    // so a crashed run's claim goes stale instead of blocking forever.
     if (isCron) {
       await supabaseFetch(`/daily?date_key=eq.${encodeURIComponent(dateKey)}`, {
         method: 'PATCH',
         headers: { 'Prefer': 'return=minimal' },
-        body: JSON.stringify({ ig_posted: true })
+        body: JSON.stringify({ ig_posted: true, ig_posted_at: new Date().toISOString() })
       });
     }
 
@@ -232,33 +168,7 @@ exports.handler = async (event) => {
     const feedImageUrl = row.feed_image_url || row.story_image_url;
     const caption = await generateCaption(row, rainTiming);
 
-    let feedPostId;
-
-    if (templateType === 'daily' && row.slide2_url) {
-      // 2-slide carousel: slide 1 = rating + mood, slide 2 = fit + hair
-      console.log('auto-post-ig: posting daily as 2-slide carousel');
-      const [item1Id, item2Id] = await Promise.all([
-        createCarouselItem(feedImageUrl),
-        createCarouselItem(row.slide2_url)
-      ]);
-      await Promise.all([waitForContainer(item1Id), waitForContainer(item2Id)]);
-      const carouselId = await createCarouselContainer([item1Id, item2Id], caption);
-      await waitForContainer(carouselId);
-      feedPostId = await publishIGContainer(carouselId);
-    } else {
-      // Single image post (weekly and other templates)
-      const feedContainerId = await createIGContainer(feedImageUrl, caption, false);
-      await waitForContainer(feedContainerId);
-      feedPostId = await publishIGContainer(feedContainerId);
-    }
-
-    // Story post (always single image)
-    const storyContainerId = await createIGContainer(row.story_image_url, null, true);
-    await waitForContainer(storyContainerId);
-    const storyPostId = await publishIGContainer(storyContainerId);
-
-    // Record in Supabase
-    await supabaseFetch(`/daily?date_key=eq.${encodeURIComponent(dateKey)}`, {
+    const record = (feedPostId) => { feedLive = true; return supabaseFetch(`/daily?date_key=eq.${encodeURIComponent(dateKey)}`, {
       method: 'PATCH',
       headers: { 'Prefer': 'return=minimal' },
       body: JSON.stringify({
@@ -267,9 +177,17 @@ exports.handler = async (event) => {
         ig_caption: caption,
         ig_posted_at: new Date().toISOString()
       })
-    });
+    }); };
 
-    console.log(`auto-post-ig: posted feed=${feedPostId} story=${storyPostId}`);
+    claimed = isCron;
+    const { feedPostId, storyPostId, storyError } = await publishDaily({
+      templateType, feedImageUrl, slide2Url: row.slide2_url,
+      storyImageUrl: row.story_image_url, caption
+    }, { onFeedPublished: record });
+    claimed = false;
+    await recordIgError(dateKey, storyError ? `story: ${storyError}` : null);
+
+    console.log(`auto-post-ig: posted feed=${feedPostId} story=${storyPostId}${storyError ? ' (story failed: ' + storyError + ')' : ''}`);
     return {
       statusCode: 200,
       headers,
@@ -278,6 +196,18 @@ exports.handler = async (event) => {
 
   } catch (err) {
     console.error('auto-post-ig error:', err);
+    // Give the claim back so Netlify's retry (1 min, then 2 min) can actually try again.
+    // Never when the feed is already live: releasing then would invite a double post.
+    if (claimed && !feedLive) {
+      try {
+        await supabaseFetch(`/daily?date_key=eq.${encodeURIComponent(dateKey)}`, {
+          method: 'PATCH',
+          headers: { 'Prefer': 'return=minimal' },
+          body: JSON.stringify({ ig_posted: false, ig_posted_at: null })
+        });
+      } catch (e) { console.error('auto-post-ig: could not release the claim:', e.message); }
+    }
+    await recordIgError(dateKey, describeError(err));
     return { statusCode: 500, headers, body: JSON.stringify({ error: err.message }) };
   }
 };

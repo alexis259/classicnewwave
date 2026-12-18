@@ -66,7 +66,8 @@ test('winter: at 8am New York with a synopsis, it proceeds and claims the post',
   pinNow('2026-11-03T13:00:05Z');
   try {
     await run(cron);
-    assert.deepEqual(seen.patches[0], { ig_posted: true });
+    assert.equal(seen.patches[0].ig_posted, true);
+    assert.ok(seen.patches[0].ig_posted_at, 'the claim carries its time');
   } finally { unpin(); }
 });
 

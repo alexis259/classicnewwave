@@ -5,14 +5,13 @@
 
 const { generateAndUpload } = require('./generate-ig-graphic');
 const { generateCaption } = require('./ig-caption');
+const { publishDaily, describeError, recordIgError } = require('./ig-publish');
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const META_IG_USER_ID = process.env.META_IG_USER_ID;
 const META_PAGE_ACCESS_TOKEN = process.env.META_PAGE_ACCESS_TOKEN;
 const ADMIN_PW = process.env.ADMIN_PW;
-
-const META_API = 'https://graph.facebook.com/v21.0';
 
 async function supabaseFetch(path, options = {}) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1${path}`, {
@@ -31,83 +30,6 @@ async function supabaseFetch(path, options = {}) {
 
 function toNYCDateKey(date) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(date);
-}
-
-async function createIGContainer(imageUrl, caption, isStory) {
-  const params = new URLSearchParams({ access_token: META_PAGE_ACCESS_TOKEN });
-  params.set('image_url', imageUrl);
-  if (isStory) {
-    params.set('media_type', 'STORIES');
-  } else {
-    params.set('caption', caption);
-  }
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta container error: ${data.error.message}`);
-  return data.id;
-}
-
-async function createCarouselItem(imageUrl) {
-  const params = new URLSearchParams({
-    access_token: META_PAGE_ACCESS_TOKEN,
-    image_url: imageUrl,
-    is_carousel_item: 'true'
-  });
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta carousel item error: ${data.error.message}`);
-  return data.id;
-}
-
-async function createCarouselContainer(childIds, caption) {
-  const params = new URLSearchParams({
-    access_token: META_PAGE_ACCESS_TOKEN,
-    media_type: 'CAROUSEL',
-    caption,
-    children: childIds.join(',')
-  });
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta carousel container error: ${data.error.message}`);
-  return data.id;
-}
-
-async function waitForContainer(containerId, maxWaitMs = 90000) {
-  const interval = 3000;
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    const res = await fetch(
-      `${META_API}/${containerId}?fields=status_code&access_token=${META_PAGE_ACCESS_TOKEN}`
-    );
-    const data = await res.json();
-    if (data.status_code === 'FINISHED') return;
-    if (data.status_code === 'ERROR') throw new Error(`Meta container processing failed: ${containerId}`);
-    await new Promise(r => setTimeout(r, interval));
-  }
-  throw new Error(`Meta container timed out after ${maxWaitMs}ms: ${containerId}`);
-}
-
-async function publishIGContainer(containerId) {
-  const params = new URLSearchParams({
-    creation_id: containerId,
-    access_token: META_PAGE_ACCESS_TOKEN
-  });
-  const res = await fetch(`${META_API}/${META_IG_USER_ID}/media_publish`, {
-    method: 'POST',
-    body: params
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(`Meta publish error: ${data.error.message}`);
-  return data.id;
 }
 
 exports.handler = async (event) => {
@@ -141,8 +63,8 @@ exports.handler = async (event) => {
     return { statusCode: 200, headers, body: JSON.stringify({ skipped: true, reason: 'Meta credentials not configured' }) };
   }
 
+  let dateKey = toNYCDateKey(new Date());
   try {
-    const dateKey = toNYCDateKey(new Date());
 
     // Force-refresh weather score so the graphic uses the latest OWM forecast
     const siteUrl = process.env.URL || process.env.DEPLOY_URL;
@@ -179,29 +101,7 @@ exports.handler = async (event) => {
     const feedImageUrl = row.feed_image_url || row.story_image_url;
     const caption = await generateCaption(row, rainTiming);
 
-    let feedPostId;
-
-    if (templateType === 'daily' && row.slide2_url) {
-      console.log('manual-post-ig: posting daily as 2-slide carousel');
-      const [item1Id, item2Id] = await Promise.all([
-        createCarouselItem(feedImageUrl),
-        createCarouselItem(row.slide2_url)
-      ]);
-      await Promise.all([waitForContainer(item1Id), waitForContainer(item2Id)]);
-      const carouselId = await createCarouselContainer([item1Id, item2Id], caption);
-      await waitForContainer(carouselId);
-      feedPostId = await publishIGContainer(carouselId);
-    } else {
-      const feedContainerId = await createIGContainer(feedImageUrl, caption, false);
-      await waitForContainer(feedContainerId);
-      feedPostId = await publishIGContainer(feedContainerId);
-    }
-
-    const storyContainerId = await createIGContainer(row.story_image_url, null, true);
-    await waitForContainer(storyContainerId);
-    const storyPostId = await publishIGContainer(storyContainerId);
-
-    await supabaseFetch(`/daily?date_key=eq.${encodeURIComponent(dateKey)}`, {
+    const record = (feedPostId) => supabaseFetch(`/daily?date_key=eq.${encodeURIComponent(dateKey)}`, {
       method: 'PATCH',
       headers: { 'Prefer': 'return=minimal' },
       body: JSON.stringify({
@@ -212,7 +112,13 @@ exports.handler = async (event) => {
       })
     });
 
-    console.log(`manual-post-ig: posted feed=${feedPostId} story=${storyPostId}`);
+    const { feedPostId, storyPostId, storyError } = await publishDaily({
+      templateType, feedImageUrl, slide2Url: row.slide2_url,
+      storyImageUrl: row.story_image_url, caption
+    }, { onFeedPublished: record });
+    await recordIgError(dateKey, storyError ? `story: ${storyError}` : null);
+
+    console.log(`manual-post-ig: posted feed=${feedPostId} story=${storyPostId}${storyError ? ' (story failed: ' + storyError + ')' : ''}`);
     return {
       statusCode: 200,
       headers,
@@ -221,6 +127,9 @@ exports.handler = async (event) => {
 
   } catch (err) {
     console.error('manual-post-ig error:', err);
+    // A background function returns 202 before it runs, so the control room never sees
+    // this response. Save the reason on the row so the card can show it.
+    await recordIgError(dateKey, describeError(err));
     return { statusCode: 500, headers, body: JSON.stringify({ error: err.message }) };
   }
 };

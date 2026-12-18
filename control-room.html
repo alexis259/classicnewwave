@@ -696,7 +696,7 @@ async function loadAll() {
   const imported    = row.temp != null;
   const hasScore    = row.score != null;
   const synApproved = !!row.approved;
-  const igPosted    = !!row.ig_posted;
+  const igPosted    = !!(row.ig_posted && row.ig_post_id);
   const alertFlag   = row.alert_flag || null;
   const alertPosted = (row.alerts_posted || []).includes(alertFlag) || !!row.alert_ig_posted;
   const feedUrl     = row.feed_image_url || null;
@@ -1022,7 +1022,7 @@ async function loadMetaHealth() {
 
 function renderSystemHealth(row, supabaseOk) {
   lastHealthArgs = [row, supabaseOk];
-  const igPosted = !!row.ig_posted;
+  const igPosted = !!(row.ig_posted && row.ig_post_id);
   const igPostedAt = row.ig_posted_at;
   const lastPostDaysAgo = daysAgo(igPostedAt);
 
